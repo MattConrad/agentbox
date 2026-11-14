@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# One long-lived Docker Sandbox VM per Git project.
+#
+# First use:
+#   - project must live under $AGENTBOX_ROOT (default: ~/work)
+#   - project must be a clean Git working tree
+#   - creates a clone-mode sandbox with a shell workload plus Codex + Claude
+#
+# Later uses:
+#   - reuses the existing sandbox
+#   - drops directly into bash inside the VM
+
+WORK_ROOT="${AGENTBOX_ROOT:-$HOME/work}"
+SHELL_KIT="docker.io/docker/sbx-kit-shell:1.0.0"
+CODEX_KIT="docker.io/docker/sbx-kit-codex-mixin:0.164.0"
+# commented for now, because this kit fights with the Pi kit in using Anthropic cred service
+# CLAUDE_KIT="docker.io/docker/sbx-kit-claude-mixin:2.1.311"
+PI_KIT="docker.io/sbx/pi-mixin:latest"
+
+usage() {
+    cat <<'USAGE'
+Usage: agentbox [PROJECT]
+
+Enter the persistent Docker Sandbox for a Git project.
+PROJECT defaults to the current directory.
+
+Examples:
+  agentbox .
+  agentbox ~/work/csharp/baroque-stories
+
+Environment:
+  AGENTBOX_ROOT   Allowed project root (default: ~/work)
+USAGE
+}
+
+die() {
+    printf 'agentbox: %s\n' "$*" >&2
+    exit 1
+}
+
+warn() {
+    printf 'agentbox: warning: %s\n' "$*" >&2
+}
+
+if [[ ${1:-} == "-h" || ${1:-} == "--help" ]]; then
+    usage
+    exit 0
+fi
+
+(( $# <= 1 )) || die "expected at most one PROJECT argument"
+project_arg="${1:-.}"
+
+command -v sbx >/dev/null 2>&1 || die "sbx is not on PATH"
+command -v git >/dev/null 2>&1 || die "git is not on PATH"
+command -v realpath >/dev/null 2>&1 || die "realpath is not on PATH"
+
+[[ -d "$project_arg" ]] || die "not a directory: $project_arg"
+
+work_root="$(realpath "$WORK_ROOT")"
+repo_root_raw="$(git -C "$project_arg" rev-parse --show-toplevel 2>/dev/null)" \
+    || die "not inside a Git working tree: $project_arg"
+repo_root="$(realpath "$repo_root_raw")"
+
+# Deliberately restrict agentbox-created sandboxes to ~/work (or AGENTBOX_ROOT).
+case "$repo_root/" in
+    "$work_root/"*) ;;
+    *) die "repository is outside $work_root: $repo_root" ;;
+esac
+
+relative="${repo_root#"$work_root"/}"
+[[ "$relative" != "$repo_root" && -n "$relative" ]] \
+    || die "repository must be below, not equal to, $work_root"
+
+# Produce a readable Docker-safe name, e.g.
+#   ~/work/csharp/baroque-stories -> agent-csharp-baroque-stories
+slug="$(printf '%s' "$relative" \
+    | sed -E 's#[/ _]+#-#g; s#[^A-Za-z0-9.-]+#-#g; s#-+#-#g; s#^[.-]+##; s#[.-]+$##')"
+[[ -n "$slug" ]] || die "could not derive a sandbox name from: $relative"
+
+sandbox="agent-$slug"
+
+# sbx sandbox names are limited to 63 characters. Preserve readability while
+# making long paths deterministic and collision-resistant.
+if (( ${#sandbox} > 63 )); then
+    hash="$(printf '%s' "$repo_root" | sha256sum | cut -c1-8)"
+    sandbox="agent-${slug:0:48}-$hash"
+fi
+
+sandbox_names="$(sbx ls -q)" \
+    || die "could not list Docker sandboxes"
+
+sandbox_exists=false
+if grep -Fxq -- "$sandbox" <<< "$sandbox_names"; then
+    sandbox_exists=true
+fi
+
+if [[ "$sandbox_exists" == false ]]; then
+    dirty="$(git -C "$repo_root" status --porcelain=v1)"
+    if [[ -n "$dirty" ]]; then
+        printf 'agentbox: repository must be clean before first sandbox creation:\n\n' >&2
+        git -C "$repo_root" status --short >&2
+        printf '\nCommit or stash those changes, then run agentbox again.\n' >&2
+        exit 1
+    fi
+
+    if ! git -C "$repo_root" remote get-url origin >/dev/null 2>&1; then
+        warn "repository has no 'origin' remote; GitHub/remote synchronization will need to be configured inside the sandbox"
+    fi
+
+    printf 'Creating sandbox %s for %s\n' "$sandbox" "$repo_root"
+
+    # someday we'll want CLAUDE_KIT here, maybe
+    sbx create \
+        --name "$sandbox" \
+        --clone \
+        --skills=off \
+        --pull always \
+        --kit "$CODEX_KIT" \
+        --kit "$PI_KIT" \
+        "$SHELL_KIT" \
+        "$repo_root"
+
+else
+    printf 'Using existing sandbox %s\n' "$sandbox"
+fi
+
+printf 'Entering %s (type exit to return to the host)\n' "$sandbox"
+exec sbx exec -it "$sandbox" bash
