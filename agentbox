@@ -6,16 +6,26 @@ set -euo pipefail
 # First use:
 #   - project must live under $AGENTBOX_ROOT (default: ~/work)
 #   - project must be a clean Git working tree
-#   - creates a clone-mode sandbox with a shell workload plus Codex + Claude
+#   - creates a clone-mode sandbox with a shell workload plus Codex + Pi
 #
 # Later uses:
 #   - reuses the existing sandbox
+#   - preserves all existing sandbox files and worktrees
 #   - drops directly into bash inside the VM
+#
+# Every use:
+#   - ensures a sandbox-private sibling directory exists for Git worktrees
+#   - never creates that directory on the host
+#
+# Example sandbox layout:
+#   ~/work/csharp/learn-korean/
+#   ~/work/csharp/learn-korean-worktrees/
 
 WORK_ROOT="${AGENTBOX_ROOT:-$HOME/work}"
 SHELL_KIT="docker.io/docker/sbx-kit-shell:1.0.0"
 CODEX_KIT="docker.io/docker/sbx-kit-codex-mixin:0.164.0"
-# commented for now, because this kit fights with the Pi kit in using Anthropic cred service
+# commented for now, because this kit fights with the Pi kit
+# in using Anthropic cred service
 # CLAUDE_KIT="docker.io/docker/sbx-kit-claude-mixin:2.1.311"
 PI_KIT="docker.io/sbx/pi-mixin:latest"
 
@@ -25,6 +35,9 @@ Usage: agentbox [PROJECT]
 
 Enter the persistent Docker Sandbox for a Git project.
 PROJECT defaults to the current directory.
+
+Each sandbox has a private sibling directory for Git worktrees:
+  PROJECT-worktrees/
 
 Examples:
   agentbox .
@@ -126,5 +139,51 @@ else
     printf 'Using existing sandbox %s\n' "$sandbox"
 fi
 
+# ------------------------------------------------------------
+# Initialize a sandbox-private directory for Git worktrees.
+#
+# This path exists inside the VM, NOT on the host.
+# It is a sibling of the cloned repository.
+#
+# For existing sandboxes:
+#   - create the directory if absent
+#   - leave existing directories completely untouched
+#   - never delete, overwrite, or change existing worktrees
+#
+# Root is needed only because the repository's parent directory
+# is owned by root inside the sandbox.
+# ------------------------------------------------------------
+
+worktree_dir="$(dirname "$repo_root")/$(basename "$repo_root")-worktrees"
+
+sbx exec -u root "$sandbox" sh -c '
+    set -eu
+    dir="$1"
+
+    if [ -L "$dir" ]; then
+        echo "agentbox: worktree path is a symlink: $dir" >&2
+        exit 1
+    elif [ -e "$dir" ]; then
+        if [ ! -d "$dir" ]; then
+            echo "agentbox: worktree path exists but is not a directory: $dir" >&2
+            exit 1
+        fi
+    else
+        echo "Creating sandbox worktree directory: $dir"
+        install -d -o agent -g agent -m 0755 "$dir"
+    fi
+' sh "$worktree_dir" \
+    || die "could not initialize sandbox worktree directory"
+
+# Verify access as the ordinary sandbox user.
+# Never silently alter ownership or permissions of existing directories.
+sbx exec "$sandbox" sh -c '
+    dir="$1"
+    test -d "$dir" && test -w "$dir" && test -x "$dir"
+' sh "$worktree_dir" \
+    || die "worktree directory is not writable by the sandbox user: $worktree_dir"
+
+printf 'Worktree directory: %s\n' "$worktree_dir"
 printf 'Entering %s (type exit to return to the host)\n' "$sandbox"
+
 exec sbx exec -it "$sandbox" bash
