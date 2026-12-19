@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+AGENTBOX_VERSION="0.01"
+
 # One long-lived Docker Sandbox VM per Git project.
 #
 # First use:
@@ -14,6 +16,7 @@ set -euo pipefail
 #   - drops directly into bash inside the VM
 #
 # Every use:
+#   - ensures the default Git pager is available
 #   - ensures a sandbox-private sibling directory exists for Git worktrees
 #   - never creates that directory on the host
 #
@@ -21,9 +24,8 @@ set -euo pipefail
 #   ~/work/csharp/learn-korean/
 #   ~/work/csharp/learn-korean-worktrees/
 
-WORK_ROOT="${AGENTBOX_ROOT:-$HOME/work}"
 SHELL_KIT="docker.io/docker/sbx-kit-shell:1.0.0"
-CODEX_KIT="docker.io/docker/sbx-kit-codex-mixin:0.164.0"
+CODEX_KIT="docker.io/sbx/codex-mixin:0.177.4"
 # commented for now, because this kit fights with the Pi kit
 # in using Anthropic cred service
 # CLAUDE_KIT="docker.io/docker/sbx-kit-claude-mixin:2.1.311"
@@ -32,9 +34,15 @@ PI_KIT="docker.io/sbx/pi-mixin:latest"
 usage() {
     cat <<'USAGE'
 Usage: agentbox [PROJECT]
+       agentbox --version
 
-Enter the persistent Docker Sandbox for a Git project.
+Open a shell in the persistent Docker Sandbox for a Git project.
 PROJECT defaults to the current directory.
+
+Inside the shell:
+  codex             Use direct ChatGPT sign-in with ~/.codex-direct.
+                    If prompted, choose Sign in with Device Code.
+  codex-host-creds  Use the Codex kit's host-managed credentials.
 
 Each sandbox has a private sibling directory for Git worktrees:
   PROJECT-worktrees/
@@ -60,10 +68,14 @@ warn() {
 if [[ ${1:-} == "-h" || ${1:-} == "--help" ]]; then
     usage
     exit 0
+elif [[ ${1:-} == "--version" ]]; then
+    printf 'agentbox %s\n' "$AGENTBOX_VERSION"
+    exit 0
 fi
 
 (( $# <= 1 )) || die "expected at most one PROJECT argument"
 project_arg="${1:-.}"
+WORK_ROOT="${AGENTBOX_ROOT:-$HOME/work}"
 
 command -v sbx >/dev/null 2>&1 || die "sbx is not on PATH"
 command -v git >/dev/null 2>&1 || die "git is not on PATH"
@@ -139,6 +151,21 @@ else
     printf 'Using existing sandbox %s\n' "$sandbox"
 fi
 
+# Repair missing pager alternatives in both new and reused shell kits.
+sbx exec -u root "$sandbox" sh -c '
+    set -eu
+    if ! command -v pager >/dev/null 2>&1; then
+        if ! command -v less >/dev/null 2>&1; then
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends less
+        fi
+        if ! command -v pager >/dev/null 2>&1; then
+            update-alternatives --install /usr/bin/pager pager "$(command -v less)" 77
+        fi
+        command -v pager >/dev/null
+    fi
+' || warn "could not set up the default Git pager inside $sandbox"
+
 # ------------------------------------------------------------
 # Initialize a sandbox-private directory for Git worktrees.
 #
@@ -186,4 +213,23 @@ sbx exec "$sandbox" sh -c '
 printf 'Worktree directory: %s\n' "$worktree_dir"
 printf 'Entering %s (type exit to return to the host)\n' "$sandbox"
 
-exec sbx exec -it "$sandbox" bash
+# Pass the startup code on a separate descriptor so Bash keeps the terminal on stdin.
+exec sbx exec -it "$sandbox" bash -c 'exec bash --rcfile /dev/fd/3 -i 3<<< "$1"' bash '
+    exec 3<&-
+    if [[ -r ~/.bashrc ]]; then
+        source ~/.bashrc
+    fi
+
+    unalias codex codex-host-creds 2>/dev/null || true
+
+    codex() {
+        local codex_home="$HOME/.codex-direct"
+        mkdir -p -m 700 "$codex_home" || return
+        env -u OPENAI_API_KEY -u CODEX_API_KEY -u CODEX_ACCESS_TOKEN -u OPENAI_BASE_URL \
+            CODEX_HOME="$codex_home" codex "$@"
+    }
+
+    codex-host-creds() {
+        command codex "$@"
+    }
+'
